@@ -1,0 +1,45 @@
+services:
+  # =========================================================================
+  # PostgreSQL: Primary Relational Store & Job Queue (SKIP LOCKED)
+  # NOTE: You already have a PostgreSQL container running on port 5432!
+  # If you want to use your existing container, you don't need to start this one.
+  # Just run: docker exec -it postgres psql -U postgres -c "CREATE DATABASE taskflow;"
+  # =========================================================================
+  postgres:
+    image: postgres:16-alpine
+    container_name: taskflow-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: taskflow
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: password
+    ports:
+      - "5432:5432"
+    volumes:
+      - taskflow-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d taskflow"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # =========================================================================
+  # Redis: In-Memory Cache for Job Idempotency Keys (TTL expiration)
+  # =========================================================================
+  redis:
+    image: redis:7-alpine
+    container_name: taskflow-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    volumes:
+      - taskflow-redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  taskflow-postgres-data:
+  taskflow-redis-data:
