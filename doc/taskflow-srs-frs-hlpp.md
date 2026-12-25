@@ -2,8 +2,8 @@
 
 ## Requirements & Project Plan
 
-**Document status:** Draft v1.2 · Living document, updated as the build progresses  
-**Date:** September 17, 2026  
+**Document status:** Draft v1.3 · Living document, updated as the build progresses (Milestones 0–3 implemented)  
+**Date:** December 26, 2026  
 **Owner:** Suswagatam  
 
 **Contents**  
@@ -21,7 +21,7 @@
 
 ### 1.1 Purpose
 
-This document defines the requirements for **TaskFlow**, a distributed job scheduling and execution platform built with Spring Boot 4 and Java 25. The project's purpose is to build hands-on, production-shaped practice with advanced Java (virtual threads, scoped values, sealed types, pattern matching) and advanced Spring Boot (Security, AOP, JPA-based locking, caching, observability) inside one coherent system, rather than a set of disconnected exercises.
+This document defines the requirements for **TaskFlow**, a distributed job scheduling and execution platform built with Spring Boot 4 and Java 21 LTS (originally drafted targeting Java 25; aligned to Java 21 LTS for local toolchain compatibility). The project's purpose is to build hands-on, production-shaped practice with advanced Java (virtual threads, sealed types, records, pattern matching; Scoped Values deferred as a preview/Java 25+ upgrade) and advanced Spring Boot (Security, AOP, JPA-based locking, caching, observability) inside one coherent system, rather than a set of disconnected exercises.
 
 ### 1.2 Scope
 
@@ -60,8 +60,8 @@ TaskFlow lets a client submit a unit of work ("job") through a REST API. The sys
 
 **Operating environment**
 
-- Java 25 (LTS), Spring Boot 4.1.x (Spring Framework 7)
-- PostgreSQL (primary store), Redis (caching/idempotency)
+- Java 21 (LTS), Spring Boot 4.1.x (Spring Framework 7)
+- PostgreSQL 16 (primary store + `SKIP LOCKED` queue), Redis 7 (planned caching/idempotency fast path)
 - Docker Compose locally, GitHub Actions for CI
 
 **Constraints**
@@ -125,7 +125,9 @@ Each requirement is tagged **Must / Should / Could**.
 - **FR-8** (Must) Each job type maps to a registered handler — a generic, functional `JobHandler<T>` interface.
 - **FR-9** (Must) On handler failure, the job retries with exponential backoff up to a configurable max-attempts.
 - **FR-10** (Must) After exhausting retries, the job moves to `DEAD_LETTERED` and is excluded from further automatic execution.
-- **FR-18** (Should) Job execution context (job ID, attempt number, trace ID) is propagated through the call stack via Scoped Values (JEP 506) rather than ThreadLocal.
+- **FR-18** (Should) Job execution context (job ID, attempt number, trace ID) is propagated through log output via MDC (or Scoped Values if upgraded to Java 25+) rather than explicit parameter threading.
+- **FR-20** (Must — added in v1.3) Workers acquire a time-bounded lease (`locked_by`, `locked_until`) on claim, renew it via periodic heartbeats, and use fenced updates (`locked_by` + `attempt_count`) on completion/failure so stale workers cannot overwrite newer state.
+- **FR-21** (Must — added in v1.3) A periodic reaper recovers abandoned `RUNNING` jobs whose lease has expired (requeueing to `PENDING` if attempts remain, or `DEAD_LETTERED` otherwise). Handlers must be idempotent because execution is **at-least-once**.
 
 ### 2.4 Job Status & History
 
@@ -243,18 +245,19 @@ Local development runs three containers via Docker Compose: the Spring Boot app,
 ### 4.1 Package Structure
 
 ```txt
-com.suswagatam.taskflow
-├── api            → REST controllers, request/response DTOs (records)
-├── domain         → Job, JobStatus (sealed), JobAttempt, domain exceptions
-├── persistence    → Spring Data repositories, the claim query
-├── worker         → WorkerPool, JobDispatcher, JobHandler<T> + registry
-├── retry          → @Retryable annotation, RetryAspect (AOP)
-├── security       → SecurityConfig, ApiKeyAuthFilter, roles
-├── observability  → Micrometer meter registrations
-└── config         → application properties, virtual-thread executor config
+dev.swgtm.taskflow
+├── api            → JobController + api.dto (SubmitJobRequest, JobResponse records)
+├── config         → SecurityConfig (temporary permissive config until Milestone 5)
+├── domain         → Job (record + lifecycle transitions), JobStatus (sealed)
+├── persistence    → JobEntity (JPA/jsonb/leases), JobRepository (SKIP LOCKED, reaper, fenced updates)
+├── service        → JobService (submission, idempotency, lookup)
+└── worker         → JobWorker (virtual threads + heartbeat + reaper), JobHandler, JobHandlerRegistry
 ```
+*(Planned in upcoming milestones: `retry`, `security`, `observability`, and `job_attempts` persistence.)*
 
-### 4.2 Domain Model (→ FR-7, FR-18, NFR-7)
+### 4.2 Domain Model (→ FR-7, NFR-7)
+
+`attemptCount` lives exclusively on `Job` (single source of truth), avoiding drift between `Job` and `JobStatus`.
 
 ```java
 public sealed interface JobStatus
@@ -262,9 +265,9 @@ public sealed interface JobStatus
                 JobStatus.Failed, JobStatus.DeadLettered {
 
     record Pending() implements JobStatus {}
-    record Running(int attempt) implements JobStatus {}
+    record Running() implements JobStatus {}
     record Completed(Instant completedAt) implements JobStatus {}
-    record Failed(int attempt, String reason) implements JobStatus {}
+    record Failed(String reason) implements JobStatus {}
     record DeadLettered(String reason) implements JobStatus {}
 }
 
@@ -276,11 +279,15 @@ public record Job(
         String idempotencyKey,
         Instant runAt,
         Instant createdAt,
-        int attemptCount
-) {}
+        int attemptCount,
+        int maxAttempts
+) {
+    // Factory: Job.newPending(...)
+    // Immutable transitions: markRunning(), markCompleted(Instant), markFailed(String, Instant), markDeadLettered(String)
+}
 ```
 
-### 4.3 Database Schema (→ FR-4, FR-5)
+### 4.3 Database Schema (→ FR-4, FR-5, FR-20, FR-21)
 
 ```sql
 CREATE TABLE jobs (
@@ -292,12 +299,18 @@ CREATE TABLE jobs (
     run_at           TIMESTAMPTZ   NOT NULL DEFAULT now(),
     attempt_count    INT           NOT NULL DEFAULT 0,
     max_attempts     INT           NOT NULL DEFAULT 5,
+    failure_reason   TEXT,
+    completed_at     TIMESTAMPTZ,
+    locked_by        VARCHAR(100),
+    locked_until     TIMESTAMPTZ,
     created_at       TIMESTAMPTZ   NOT NULL DEFAULT now(),
     updated_at       TIMESTAMPTZ   NOT NULL DEFAULT now()
 );
 
-CREATE INDEX idx_jobs_claimable ON jobs (status, run_at) WHERE status = 'PENDING';
+CREATE INDEX idx_jobs_claimable ON jobs (status, run_at);
+CREATE INDEX idx_jobs_expired_leases ON jobs (status, locked_until);
 
+-- Planned in Milestone 4:
 CREATE TABLE job_attempts (
     id           UUID PRIMARY KEY,
     job_id       UUID REFERENCES jobs(id),
@@ -309,15 +322,26 @@ CREATE TABLE job_attempts (
 );
 ```
 
-Claim query used by every worker poll:
+Atomic claim + lease query used by every worker poll (`JobRepository.claimPendingJobs`):
 
 ```sql
-SELECT * FROM jobs
-WHERE status = 'PENDING' AND run_at <= now()
-ORDER BY run_at
-LIMIT :batchSize
-FOR UPDATE SKIP LOCKED;
+UPDATE jobs
+SET status = 'RUNNING',
+    attempt_count = attempt_count + 1,
+    locked_by = :workerId,
+    locked_until = :lockedUntil,
+    updated_at = now()
+WHERE id IN (
+    SELECT id FROM jobs
+    WHERE status = 'PENDING' AND run_at <= now()
+    ORDER BY run_at
+    LIMIT :batchSize
+    FOR UPDATE SKIP LOCKED
+)
+RETURNING *;
 ```
+
+*(Heartbeats, fenced completion/failure updates, and the expired-lease reaper are implemented in `JobRepository`.)*
 
 ### 4.4 REST API Contract (→ FR-1, FR-11–FR-17)
 
@@ -334,20 +358,15 @@ FOR UPDATE SKIP LOCKED;
 ### 4.5 Core Interfaces (→ FR-8, FR-6)
 
 ```java
-@FunctionalInterface
-public interface JobHandler<T> {
-    void handle(T payload) throws JobExecutionException;
-}
-
-public interface JobQueue {
-    List<Job> claim(int batchSize);
-    void markCompleted(UUID jobId);
-    void markFailed(UUID jobId, String reason);
-    void markDeadLettered(UUID jobId, String reason);
+public interface JobHandler {
+    String jobType();
+    void handle(Job job) throws Exception;
 }
 ```
 
-`JobQueue` has one implementation in v1 (Postgres). The interface boundary is what makes swapping in Kafka later (FR-6) a matter of adding an implementation, not rewriting callers.
+Handlers are auto-registered by `JobHandlerRegistry` via Spring dependency injection (`List<JobHandler>`). Adding a new job type only requires adding a `@Component` implementing `JobHandler`.
+
+*(A `JobQueue` interface abstraction remains a planned stretch goal for FR-6 / Kafka v2; v1 uses `JobRepository` directly inside `JobWorker`.)*
 
 ### 4.6 Worker Concurrency Design (→ FR-7, FR-18)
 
