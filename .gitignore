@@ -8,6 +8,10 @@ target/
 .DS_Store
 **/.DS_Store
 
+# Local exported docs
+doc/*.pdf
+doc/*.html
+
 
 ### STS ###
 .apt_generated
