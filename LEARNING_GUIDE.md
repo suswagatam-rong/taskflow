@@ -256,19 +256,7 @@ PostgreSQL JDBC Driver            ← Sends SQL over the wire to Postgres
 | 2026-11-29 | Milestone 2 | Built `JobController`, `JobService`, DTOs (`SubmitJobRequest`, `JobResponse`), and temporary `SecurityConfig` with DB-backed idempotency. | Completed |
 | 2026-12-25 | Milestone 3 Prep | Designed crash-safe job claiming: leases (`locked_until`), heartbeats, reaper recovery, fencing checks, and at-least-once idempotency. | Completed |
 | 2026-12-25 | Milestone 3 | Added `locked_by`/`locked_until`, `SKIP LOCKED` claim + heartbeat + fenced updates + reaper in `JobRepository`, `JobHandlerRegistry`, `SendEmailJobHandler`, and virtual-thread `JobWorker`. | Completed |
-
----
-
-## 📖 Module 3 Prep: Crash-Safe Job Execution (Why `SKIP LOCKED` Isn't Enough)
-
-- **The Problem:** `FOR UPDATE SKIP LOCKED` only locks a row *during* the short claim transaction. Once committed as `RUNNING`, if the worker crashes, the job is stuck in `RUNNING` forever ("zombie job").
-- **Ehcache vs. Redis:** Ehcache is **JVM-local** (in-process) — great for single-node hot reads. Redis is **distributed**, so multiple TaskFlow instances share the same idempotency keys and cache state.
-- **Two Short Transactions (Never Hold DB Locks During Work):**
-  1. **Claim Tx (ms):** `UPDATE ... SET status='RUNNING', attempt_count=attempt_count+1, locked_by=:workerId, locked_until=now() + interval '5 minutes' ... FOR UPDATE SKIP LOCKED RETURNING *` → commit immediately.
-  2. **Execute (outside any DB tx):** Run `JobHandler.handle(payload)` while periodically renewing `locked_until` (heartbeat).
-  3. **Finish Tx (ms) with Fencing Check:** `UPDATE ... SET status='COMPLETED', ... WHERE id=:id AND locked_by=:workerId AND attempt_count=:attempt`.
-- **Reaper Recovery:** Periodically find `status='RUNNING' AND locked_until < now()`. Requeue to `PENDING` if `attempt_count < max_attempts`, else move to `DEAD_LETTERED`.
-- **At-Least-Once Delivery:** Exactly-once execution across crashes is impossible if a worker dies after executing a side effect and before committing completion. Make handlers **idempotent** (pass `jobId` as a downstream idempotency key, or use DB unique constraints / `ON CONFLICT DO NOTHING`).
+| 2026-12-26 | Verification & Review | Verified live `POST` (`201`) → `COMPLETED`, idempotent replay (`200`), committed `0e2a993`, and reviewed codebase for Postgres TX abort & clock-skew edge cases. | Completed |
 
 ---
 
@@ -286,14 +274,27 @@ Suppose a client sends `POST /api/jobs` to charge a card or send an email, and t
 If two identical requests arrive at the exact same millisecond:
 
 1. Both call `findByIdempotencyKey("key-1")` → both see `Optional.empty()`.
-
 2. Both try to `INSERT` into PostgreSQL.
-
 3. Because `idempotency_key` has a `UNIQUE` constraint in Postgres, the first wins and the second throws `DataIntegrityViolationException`.
-
-4. `JobService` uses `saveAndFlush(...)` inside `try/catch (DataIntegrityViolationException)` so it catches the race immediately and fetches + returns the winner's job!
+4. **Subtle Postgres Gotcha (Found in Code Review):** Once a statement fails inside a Postgres transaction, the *entire* transaction is marked aborted (`25P02`). Catching `DataIntegrityViolationException` and running `findByIdempotencyKey` inside the **same** `@Transactional` method will fail—the lookup must happen in a **new transaction** (`REQUIRES_NEW` or outside `@Transactional` via `TransactionTemplate`).
 
 ---
+
+## 📖 Module 3: Crash-Safe Job Execution (Why `SKIP LOCKED` Isn't Enough)
+
+- **The Problem:** `FOR UPDATE SKIP LOCKED` only locks a row *during* the short claim transaction. Once committed as `RUNNING`, if the worker crashes, the job is stuck in `RUNNING` forever ("zombie job").
+- **Ehcache vs. Redis:** Ehcache is **JVM-local** (in-process) — great for single-node hot reads. Redis is **distributed**, so multiple TaskFlow instances share the same idempotency keys and cache state.
+- **Two Short Transactions (Never Hold DB Locks During Work):**
+  1. **Claim Tx (ms):** `UPDATE ... SET status='RUNNING', attempt_count=attempt_count+1, locked_by=:workerId, locked_until=now() + interval '5 minutes' ... FOR UPDATE SKIP LOCKED RETURNING *` → commit immediately.
+  2. **Execute (outside any DB tx):** Run `JobHandler.handle(payload)` while periodically renewing `locked_until` (heartbeat).
+  3. **Finish Tx (ms) with Fencing Check:** `UPDATE ... SET status='COMPLETED', ... WHERE id=:id AND locked_by=:workerId AND attempt_count=:attempt`.
+- **Reaper Recovery:** Periodically find `status='RUNNING' AND locked_until < now()`. Requeue to `PENDING` if `attempt_count < max_attempts`, else move to `DEAD_LETTERED`.
+- **At-Least-Once Delivery:** Exactly-once execution across crashes is impossible if a worker dies after executing a side effect and before committing completion. Make handlers **idempotent** (pass `jobId` as a downstream idempotency key, or use DB unique constraints / `ON CONFLICT DO NOTHING`).
+- **Code Review Checklist (Items to Harden):**
+  - Use a **separate transaction** for the `DataIntegrityViolationException` fallback lookup in `JobService`.
+  - Compute `locked_until` using Postgres `now()` rather than Java `Instant.now()` to avoid multi-node clock skew.
+  - Add bounded `awaitTermination` in `JobWorker.shutdown()` for graceful deploys.
+  - Move `spring.datasource.password` to `${DB_PASSWORD:password}`.
 
 ---
 
