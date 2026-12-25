@@ -22,10 +22,8 @@ public sealed interface JobStatus permits
 
     /**
      * Job has been claimed by a worker and is actively executing.
-     *
-     * @param attempt Current attempt number (1-based)
      */
-    record Running(int attempt) implements JobStatus {}
+    record Running() implements JobStatus {}
 
     /**
      * Job has successfully finished execution.
@@ -37,10 +35,9 @@ public sealed interface JobStatus permits
     /**
      * Job failed its current execution attempt and is awaiting retry backoff.
      *
-     * @param attempt Attempt number that failed
-     * @param reason  Explanation or error message
+     * @param reason Explanation or error message
      */
-    record Failed(int attempt, String reason) implements JobStatus {}
+    record Failed(String reason) implements JobStatus {}
 
     /**
      * Job has exhausted its max retry attempts and is quarantined in the Dead Letter Queue.

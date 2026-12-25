@@ -58,4 +58,72 @@ public record Job(
                 DEFAULT_MAX_ATTEMPTS
         );
     }
+
+    /**
+     * Returns a new {@link Job} in {@link JobStatus.Running} with {@code attemptCount} incremented by 1.
+     */
+    public Job markRunning() {
+        return new Job(
+                id,
+                type,
+                payload,
+                new JobStatus.Running(),
+                idempotencyKey,
+                runAt,
+                createdAt,
+                attemptCount + 1,
+                maxAttempts
+        );
+    }
+
+    /**
+     * Returns a new {@link Job} in {@link JobStatus.Completed}.
+     */
+    public Job markCompleted(Instant completedAt) {
+        return new Job(
+                id,
+                type,
+                payload,
+                new JobStatus.Completed(completedAt),
+                idempotencyKey,
+                runAt,
+                createdAt,
+                attemptCount,
+                maxAttempts
+        );
+    }
+
+    /**
+     * Returns a new {@link Job} in {@link JobStatus.Failed} scheduled for retry at {@code nextRunAt}.
+     */
+    public Job markFailed(String reason, Instant nextRunAt) {
+        return new Job(
+                id,
+                type,
+                payload,
+                new JobStatus.Failed(reason),
+                idempotencyKey,
+                nextRunAt,
+                createdAt,
+                attemptCount,
+                maxAttempts
+        );
+    }
+
+    /**
+     * Returns a new {@link Job} in {@link JobStatus.DeadLettered}.
+     */
+    public Job markDeadLettered(String reason) {
+        return new Job(
+                id,
+                type,
+                payload,
+                new JobStatus.DeadLettered(reason),
+                idempotencyKey,
+                runAt,
+                createdAt,
+                attemptCount,
+                maxAttempts
+        );
+    }
 }
