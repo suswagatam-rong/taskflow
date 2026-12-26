@@ -30,7 +30,7 @@ public interface JobRepository extends JpaRepository<JobEntity, UUID> {
             SET status = 'RUNNING',
                 attempt_count = attempt_count + 1,
                 locked_by = :workerId,
-                locked_until = :lockedUntil,
+                locked_until = now() + make_interval(secs => CAST(:leaseSeconds AS double precision)),
                 updated_at = now()
             WHERE id IN (
                 SELECT id FROM jobs
@@ -44,16 +44,17 @@ public interface JobRepository extends JpaRepository<JobEntity, UUID> {
     List<JobEntity> claimPendingJobs(
             @Param("workerId") String workerId,
             @Param("batchSize") int batchSize,
-            @Param("lockedUntil") Instant lockedUntil
+            @Param("leaseSeconds") long leaseSeconds
     );
 
     /**
-     * Heartbeat: extends the lease for a job still owned by this worker and attempt.
+     * Heartbeat: extends the lease for a job still owned by this worker and attempt
+     * using PostgreSQL's clock so all workers share a single time source.
      */
     @Modifying
     @Query(value = """
             UPDATE jobs
-            SET locked_until = :lockedUntil,
+            SET locked_until = now() + make_interval(secs => CAST(:leaseSeconds AS double precision)),
                 updated_at = now()
             WHERE id = :id
               AND status = 'RUNNING'
@@ -64,7 +65,7 @@ public interface JobRepository extends JpaRepository<JobEntity, UUID> {
             @Param("id") UUID id,
             @Param("workerId") String workerId,
             @Param("attemptCount") int attemptCount,
-            @Param("lockedUntil") Instant lockedUntil
+            @Param("leaseSeconds") long leaseSeconds
     );
 
     /**

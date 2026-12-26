@@ -8,6 +8,7 @@ import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.server.ResponseStatusException;
 import tools.jackson.databind.ObjectMapper;
 
@@ -22,10 +23,16 @@ public class JobService {
 
     private final JobRepository jobRepository;
     private final ObjectMapper objectMapper;
+    private final TransactionTemplate transactionTemplate;
 
-    public JobService(JobRepository jobRepository, ObjectMapper objectMapper) {
+    public JobService(
+            JobRepository jobRepository,
+            ObjectMapper objectMapper,
+            TransactionTemplate transactionTemplate
+    ) {
         this.jobRepository = jobRepository;
         this.objectMapper = objectMapper;
+        this.transactionTemplate = transactionTemplate;
     }
 
     /**
@@ -36,15 +43,20 @@ public class JobService {
 
     /**
      * Persists a new job or returns the existing job if {@code idempotencyKey} was already used.
+     * <p>
+     * Intentionally not annotated with {@code @Transactional}: in PostgreSQL, a UNIQUE
+     * constraint violation aborts the entire active transaction (SQLSTATE 25P02), so the
+     * fallback lookup must execute in a fresh transaction after the failed insert rolls back.
      */
-    @Transactional
     public SubmissionResult submitJob(SubmitJobRequest request) {
         validateRequest(request);
 
         String normalizedKey = normalizeKey(request.idempotencyKey());
         if (normalizedKey != null) {
-            Optional<JobEntity> existing = jobRepository.findByIdempotencyKey(normalizedKey);
-            if (existing.isPresent()) {
+            Optional<JobEntity> existing = transactionTemplate.execute(
+                    status -> jobRepository.findByIdempotencyKey(normalizedKey)
+            );
+            if (existing != null && existing.isPresent()) {
                 return new SubmissionResult(existing.get().toDomain(), false);
             }
         }
@@ -58,15 +70,20 @@ public class JobService {
         );
 
         try {
-            JobEntity saved = jobRepository.saveAndFlush(JobEntity.fromDomain(newJob));
+            JobEntity saved = transactionTemplate.execute(
+                    status -> jobRepository.saveAndFlush(JobEntity.fromDomain(newJob))
+            );
             return new SubmissionResult(saved.toDomain(), true);
         } catch (DataIntegrityViolationException ex) {
             // Handles the race condition where two concurrent requests arrive with the
             // same idempotencyKey simultaneously and pass the initial SELECT check.
             if (normalizedKey != null) {
-                return jobRepository.findByIdempotencyKey(normalizedKey)
-                        .map(entity -> new SubmissionResult(entity.toDomain(), false))
-                        .orElseThrow(() -> ex);
+                Optional<JobEntity> existing = transactionTemplate.execute(
+                        status -> jobRepository.findByIdempotencyKey(normalizedKey)
+                );
+                if (existing != null && existing.isPresent()) {
+                    return new SubmissionResult(existing.get().toDomain(), false);
+                }
             }
             throw ex;
         }

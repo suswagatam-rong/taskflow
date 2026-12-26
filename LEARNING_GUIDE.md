@@ -257,6 +257,7 @@ PostgreSQL JDBC Driver            ← Sends SQL over the wire to Postgres
 | 2026-12-25 | Milestone 3 Prep | Designed crash-safe job claiming: leases (`locked_until`), heartbeats, reaper recovery, fencing checks, and at-least-once idempotency. | Completed |
 | 2026-12-25 | Milestone 3 | Added `locked_by`/`locked_until`, `SKIP LOCKED` claim + heartbeat + fenced updates + reaper in `JobRepository`, `JobHandlerRegistry`, `SendEmailJobHandler`, and virtual-thread `JobWorker`. | Completed |
 | 2026-12-26 | Verification & Review | Verified live `POST` (`201`) → `COMPLETED`, idempotent replay (`200`), committed `0e2a993`, and reviewed codebase for Postgres TX abort & clock-skew edge cases. | Completed |
+| 2026-12-26 | Hardening | Fixed Postgres `25P02` race via separate `TransactionTemplate` calls, switched leases to DB `now()`, added graceful `awaitTermination`, and parameterized DB env vars. | Completed |
 
 ---
 

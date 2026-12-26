@@ -77,9 +77,8 @@ public class JobWorker {
 
     @Scheduled(fixedDelayString = "${taskflow.worker.poll-interval-ms:1000}")
     public void pollAndDispatch() {
-        Instant lockedUntil = Instant.now().plus(leaseDuration);
         List<Job> claimedJobs = transactionTemplate.execute(status ->
-                jobRepository.claimPendingJobs(workerId, batchSize, lockedUntil).stream()
+                jobRepository.claimPendingJobs(workerId, batchSize, leaseDuration.toSeconds()).stream()
                         .map(JobEntity::toDomain)
                         .toList()
         );
@@ -126,9 +125,8 @@ public class JobWorker {
 
     private void renewLeaseSafely(Job job) {
         try {
-            Instant newExpiry = Instant.now().plus(leaseDuration);
             Integer updated = transactionTemplate.execute(status ->
-                    jobRepository.renewLease(job.id(), workerId, job.attemptCount(), newExpiry)
+                    jobRepository.renewLease(job.id(), workerId, job.attemptCount(), leaseDuration.toSeconds())
             );
             if (updated == null || updated == 0) {
                 log.warn("Heartbeat lost ownership of jobId={} attempt={} workerId={}",
@@ -179,7 +177,17 @@ public class JobWorker {
 
     @PreDestroy
     public void shutdown() {
-        heartbeatExecutor.shutdownNow();
         workerExecutor.shutdown();
+        try {
+            if (!workerExecutor.awaitTermination(30, TimeUnit.SECONDS)) {
+                log.warn("Timed out waiting for in-flight jobs to finish; forcing shutdown");
+                workerExecutor.shutdownNow();
+            }
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            workerExecutor.shutdownNow();
+        } finally {
+            heartbeatExecutor.shutdownNow();
+        }
     }
 }

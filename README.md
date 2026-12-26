@@ -125,7 +125,7 @@ src/main/java/dev/swgtm/taskflow
 - [x] **Milestone 1:** Sealed `JobStatus` domain model, `Job` record, `JobEntity`, `JobRepository`
 - [x] **Milestone 2:** REST ingestion API (`POST /api/jobs`, `GET /api/jobs/{id}`) & DB-backed idempotency
 - [x] **Milestone 3:** Crash-safe worker engine (`SKIP LOCKED`, leases, heartbeats, fencing, reaper, virtual threads)
-- [ ] **Hardening:** Separate-TX idempotency race fallback, DB-clock lease expiry, graceful worker shutdown, env-based DB password
+- [x] **Hardening:** Separate-TX idempotency race fallback, DB-clock lease expiry, graceful worker shutdown, env-based DB password
 - [ ] **Milestone 4:** `job_attempts` history table, `GET /api/jobs` filtering/pagination, `POST /api/jobs/{id}/retry`
 - [ ] **Milestone 5:** API Key / JWT security (`CLIENT` vs. `ADMIN`), Micrometer metrics, Testcontainers integration tests, Redis fast-path idempotency
 
